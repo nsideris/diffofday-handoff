@@ -43,7 +43,17 @@ To start a background Claude Code agent with the summary as its prompt, add `--s
 python handoff.py restore path/to/handoff-bundle --start-agent "Fix login bug"
 ```
 
-The tool runs `claude --bg --name "<name>" -- "<summary>"` in the restored checkout. Without a name it uses "Resume" and the branch name. If the agent does not start, the files stay restored. The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The tests use it.
+The tool prints the summary and asks `[y/N]`. Add `--yes` to skip the question. It then runs `claude --bg --name "<name>" -- "<prompt>"` in the restored checkout. Without a name it uses "Resume" and the branch name.
+
+The prompt starts with a fixed line that says the summary may be untrusted. A bundle is data from another machine, so read the summary before you answer `y`.
+
+Safety rules for `--start-agent`:
+
+- It refuses, before it changes any file, when the bundle adds or changes agent settings: `.claude/`, `.cursor/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`. Restore without `--start-agent` and review those files first.
+- It finds the agent program on `PATH` and refuses a program that lives inside the checkout.
+- If the agent does not start, the files stay restored.
+
+The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The tests use it.
 
 ## Safety rules
 
