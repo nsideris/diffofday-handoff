@@ -1,0 +1,64 @@
+# diffofday-handoff
+
+Pack your unfinished agent work on one machine. Restore it on another.
+
+This is a small tool from [Diff of the Day](https://diffofday.com/editions/2026-12-07) (7 Dec 2026, idea 3: "Write a hand-off bundle so any agent can resume your unfinished work on another machine").
+
+## What the bundle holds
+
+- The branch name and the head commit.
+- A patch of all tracked changes (staged and unstaged).
+- A copy of untracked files that Git does not ignore.
+- A summary file that the agent writes: the task, the last 5 steps and the next step.
+
+## What the bundle does not hold
+
+- Ignored files (build output, `node_modules`, `.venv`).
+- Environment variables and secrets.
+- The agent's own conversation file.
+- Running processes.
+
+## Use
+
+You need Python 3 and Git. The tool has no other dependency.
+
+On machine A, inside your repository:
+
+```
+python handoff.py pack --out handoff-bundle --summary summary.md
+```
+
+Copy the `handoff-bundle` folder to machine B. On machine B, inside a clone of the same repository:
+
+```
+python handoff.py restore path/to/handoff-bundle
+```
+
+The restore prints the summary. Give it to your agent as the first message.
+
+## Safety rules
+
+- Pack refuses files that look like keys or tokens (`.env`, `*.pem`, `*.key`, private key blocks, GitHub, AWS, Slack and `sk-` tokens). It writes no bundle then.
+- Restore stops when the checkout has uncommitted changes.
+- Restore stops when the commit is not in the clone. Run `git fetch` and try again.
+- Restore stops when the branch exists here at a different commit. It shows both commits.
+- Restore stops when the patch does not apply. It does not change your files then.
+- Restore stops when an untracked file already exists.
+
+## Known limits
+
+- Staged changes arrive as unstaged changes.
+- The tool moves files on disk only. It does not move a running agent.
+- The secret scan is a pattern check. It does not find every secret.
+
+## Test
+
+```
+python tests/test_handoff.py
+```
+
+The tests create temporary repositories and run the real commands. GitHub Actions runs them on Linux, macOS and Windows.
+
+## Licence
+
+MIT.

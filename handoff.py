@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SECRET_NAME = re.compile(r"(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.key|.*\.p12)$")
+SECRET_TEXT = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9]{32,}|xox[baprs]-[A-Za-z0-9-]{10,}"
+)
+NOT_CARRIED = [
+    "ignored files (build output, node_modules, .venv)",
+    "environment variables and secrets",
+    "the agent's own conversation file",
+    "running processes",
+]
+SUMMARY_TEMPLATE = "# Hand-off summary\n\n## Task\n\n## Last 5 steps\n\n## Next step\n"
+
+
+class HandoffError(Exception):
+    pass
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        args.run(args)
+    except HandoffError as error:
+        print(f"handoff: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="handoff", description="Pack and restore unfinished agent work")
+    commands = parser.add_subparsers(dest="command", required=True)
+    pack = commands.add_parser("pack", help="save branch, changes and summary into a folder")
+    pack.add_argument("--out", default="handoff-bundle")
+    pack.add_argument("--summary", help="file with the summary written by the agent")
+    pack.set_defaults(run=run_pack)
+    restore = commands.add_parser("restore", help="restore a bundle in the current checkout")
+    restore.add_argument("bundle")
+    restore.set_defaults(run=run_restore)
+    return parser.parse_args(argv)
+
+
+def run_pack(args):
+    root = repo_root()
+    out = Path(args.out).resolve()
+    ensure_empty(out)
+    meta = {"branch": current_branch(root), "head": git(root, "rev-parse", "HEAD").strip()}
+    patch = git_bytes(root, "diff", "HEAD", "--binary")
+    untracked = list_untracked(root)
+    refuse_secrets(root, patch, untracked)
+    write_bundle(out, root, meta, patch, untracked, args.summary)
+    print(f"packed {meta['branch']} at {meta['head'][:10]}: {len(patch)} patch bytes, {len(untracked)} untracked files -> {out}")
+    print("not carried: " + "; ".join(NOT_CARRIED))
+
+
+def repo_root():
+    try:
+        return Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip())
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise HandoffError("run this inside a git repository")
+
+
+def ensure_empty(out):
+    if out.exists() and any(out.iterdir()):
+        raise HandoffError(f"{out} is not empty")
+
+
+def current_branch(root):
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if branch == "HEAD":
+        raise HandoffError("detached head: check out a branch first")
+    return branch
+
+
+def list_untracked(root):
+    raw = git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z")
+    return [name for name in raw.decode().split("\0") if name]
+
+
+def refuse_secrets(root, patch, untracked):
+    hits = [name for name in untracked if SECRET_NAME.search(name)]
+    hits += [name for name in untracked if has_secret_text((root / name).read_bytes())]
+    if has_secret_text(patch):
+        hits.append("(tracked changes)")
+    if hits:
+        raise HandoffError("refusing to pack, these look like secrets: " + ", ".join(sorted(set(hits))))
+
+
+def has_secret_text(data):
+    return bool(SECRET_TEXT.search(data.decode("utf-8", errors="ignore")))
+
+
+def write_bundle(out, root, meta, patch, untracked, summary):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "meta.json").write_text(json.dumps({**meta, "untracked": untracked}, indent=2))
+    (out / "tracked.patch").write_bytes(patch)
+    for name in untracked:
+        target = out / "untracked" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, target)
+    (out / "SUMMARY.md").write_text(Path(summary).read_text() if summary else SUMMARY_TEMPLATE)
+
+
+def run_restore(args):
+    root = repo_root()
+    bundle = Path(args.bundle).resolve()
+    meta = json.loads((bundle / "meta.json").read_text())
+    ensure_clean(root)
+    ensure_commit(root, meta["head"])
+    ensure_branch(root, meta["branch"], meta["head"])
+    apply_patch(root, bundle / "tracked.patch")
+    copy_untracked(root, bundle, meta["untracked"])
+    print(f"restored {meta['branch']} at {meta['head'][:10]}")
+    print((bundle / "SUMMARY.md").read_text())
+
+
+def ensure_clean(root):
+    if git(root, "status", "--porcelain").strip():
+        raise HandoffError("this checkout has uncommitted changes: commit or stash them first")
+
+
+def ensure_commit(root, head):
+    if subprocess.run(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd=root, capture_output=True).returncode != 0:
+        raise HandoffError(f"commit {head[:10]} is not in this clone: run git fetch and try again")
+
+
+def ensure_branch(root, branch, head):
+    exists = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root).returncode == 0
+    if not exists:
+        git(root, "checkout", "-b", branch, head)
+        return
+    local = git(root, "rev-parse", branch).strip()
+    if local != head:
+        raise HandoffError(f"branch {branch} is at {local[:10]} here but the bundle expects {head[:10]}")
+    git(root, "checkout", branch)
+
+
+def apply_patch(root, patch):
+    if patch.stat().st_size == 0:
+        return
+    result = subprocess.run(["git", "apply", "--binary", str(patch)], cwd=root, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise HandoffError("the patch does not apply cleanly: " + result.stderr.strip())
+
+
+def copy_untracked(root, bundle, names):
+    clashes = [name for name in names if (root / name).exists()]
+    if clashes:
+        raise HandoffError("these files already exist here: " + ", ".join(clashes))
+    for name in names:
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(bundle / "untracked" / name, target)
+
+
+def git(root, *args):
+    return git_bytes(root, *args).decode()
+
+
+def git_bytes(root, *args):
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    if result.returncode != 0:
+        raise HandoffError(f"git {' '.join(args)} failed: {result.stderr.decode().strip()}")
+    return result.stdout
+
+
+if __name__ == "__main__":
+    sys.exit(main())

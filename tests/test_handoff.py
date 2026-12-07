@@ -1,0 +1,132 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent / "handoff.py"
+
+
+def git(cwd, *args):
+    result = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", *args],
+                            cwd=cwd, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def handoff(cwd, *args):
+    return subprocess.run([sys.executable, str(TOOL), *args], cwd=cwd, capture_output=True, text=True)
+
+
+class HandoffRoundTrip(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.origin = base / "origin"
+        self.origin.mkdir()
+        git(self.origin, "init", "-q", "-b", "main")
+        (self.origin / "app.txt").write_text("one\ntwo\nthree\n")
+        (self.origin / "lib.txt").write_text("library\n")
+        git(self.origin, "add", ".")
+        git(self.origin, "commit", "-q", "-m", "first")
+        self.source = base / "source"
+        git(base, "clone", "-q", str(self.origin), str(self.source))
+        git(self.source, "checkout", "-q", "-b", "feature/login")
+        self.second = base / "second"
+        git(base, "clone", "-q", str(self.origin), str(self.second))
+        self.bundle = base / "bundle"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_when_a_developer_leaves_mid_task_then_the_other_machine_gets_the_same_work(self):
+        (self.source / "app.txt").write_text("one\nTWO\nthree\nfour\n")
+        (self.source / "notes").mkdir()
+        (self.source / "notes" / "todo.md").write_text("next: add logout\n")
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nTask: login form\n")
+        packed = handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+
+        restored = handoff(self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(git(self.second, "rev-parse", "--abbrev-ref", "HEAD").strip(), "feature/login")
+        self.assertEqual((self.second / "app.txt").read_text(), "one\nTWO\nthree\nfour\n")
+        self.assertEqual((self.second / "notes" / "todo.md").read_text(), "next: add logout\n")
+        self.assertIn("Task: login form", restored.stdout)
+
+    def test_when_the_work_has_a_staged_and_an_unstaged_change_then_both_arrive(self):
+        (self.source / "app.txt").write_text("one\ntwo\nthree\nstaged\n")
+        git(self.source, "add", "app.txt")
+        (self.source / "app.txt").write_text("one\ntwo\nthree\nstaged\nunstaged\n")
+        handoff(self.source, "pack", "--out", str(self.bundle))
+
+        handoff(self.second, "restore", str(self.bundle))
+
+        self.assertEqual((self.second / "app.txt").read_text(), "one\ntwo\nthree\nstaged\nunstaged\n")
+
+    def test_when_a_file_holds_a_token_then_pack_refuses_and_writes_no_bundle(self):
+        (self.source / "config.txt").write_text("key=ghp_" + "a" * 36 + "\n")
+
+        packed = handoff(self.source, "pack", "--out", str(self.bundle))
+
+        self.assertEqual(packed.returncode, 2)
+        self.assertIn("config.txt", packed.stderr)
+        self.assertFalse(self.bundle.exists())
+
+    def test_when_an_env_file_is_untracked_then_pack_refuses(self):
+        (self.source / ".env").write_text("PORT=1\n")
+
+        packed = handoff(self.source, "pack", "--out", str(self.bundle))
+
+        self.assertEqual(packed.returncode, 2)
+        self.assertIn(".env", packed.stderr)
+
+    def test_when_the_other_machine_has_uncommitted_changes_then_restore_stops_and_keeps_them(self):
+        (self.source / "app.txt").write_text("one\ntwo\nthree\nfour\n")
+        handoff(self.source, "pack", "--out", str(self.bundle))
+        (self.second / "lib.txt").write_text("my own edit\n")
+
+        restored = handoff(self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertEqual((self.second / "lib.txt").read_text(), "my own edit\n")
+        self.assertEqual((self.second / "app.txt").read_text(), "one\ntwo\nthree\n")
+        self.assertEqual(git(self.second, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+
+    def test_when_the_branch_exists_with_other_commits_then_restore_stops_and_shows_both_heads(self):
+        (self.source / "app.txt").write_text("one\ntwo\nthree\nfour\n")
+        handoff(self.source, "pack", "--out", str(self.bundle))
+        git(self.second, "checkout", "-q", "-b", "feature/login")
+        (self.second / "other.txt").write_text("x\n")
+        git(self.second, "add", ".")
+        git(self.second, "commit", "-q", "-m", "diverged")
+        git(self.second, "checkout", "-q", "main")
+
+        restored = handoff(self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertIn("feature/login", restored.stderr)
+        self.assertIn(git(self.second, "rev-parse", "feature/login").strip()[:10], restored.stderr)
+
+    def test_when_the_commit_is_missing_on_the_other_machine_then_restore_asks_for_a_fetch(self):
+        (self.source / "new.txt").write_text("n\n")
+        git(self.source, "add", ".")
+        git(self.source, "commit", "-q", "-m", "local only")
+        handoff(self.source, "pack", "--out", str(self.bundle))
+
+        restored = handoff(self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertIn("git fetch", restored.stderr)
+
+    def test_when_pack_runs_then_it_lists_what_the_bundle_does_not_carry(self):
+        packed = handoff(self.source, "pack", "--out", str(self.bundle))
+
+        self.assertIn("environment variables", packed.stdout)
+        self.assertIn("ignored files", packed.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
