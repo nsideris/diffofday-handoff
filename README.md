@@ -50,6 +50,7 @@ The restore prints the summary. Give it to your agent as the first message.
 - Staged changes arrive as unstaged changes.
 - The tool moves files on disk only. It does not move a running agent.
 - The secret scan is a pattern check. It does not find every secret.
+- Line endings follow the Git setting of the machine that restores. On Windows with `core.autocrlf=true`, a patched file gets CRLF. Git shows the same diff as on the source machine.
 
 ## Test
 
