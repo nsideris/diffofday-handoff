@@ -57,7 +57,7 @@ The restore prints the summary. Give it to your agent as the first message.
 python tests/test_handoff.py
 ```
 
-The tests create temporary repositories and run the real commands. GitHub Actions runs them on Linux, macOS and Windows.
+The tests create temporary repositories and run the real commands.
 
 ## Licence
 
