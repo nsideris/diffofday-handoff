@@ -10,13 +10,15 @@ This is a small tool from [Diff of the Day](https://diffofday.com/editions/2026-
 - A patch of all tracked changes (staged and unstaged).
 - A copy of untracked files that Git does not ignore.
 - A summary file that the agent writes: the task, the last 5 steps and the next step.
+- A draft summary from Git, when you use `--auto-summary` and no agent is available.
+- Optional: the Claude Code conversation (see "Move the conversation").
 - The summary starts with the time of packing and a warning that every claim may have moved on. It ends with a "Suggested skills" section.
 
 ## What the bundle does not hold
 
 - Ignored files (build output, `node_modules`, `.venv`).
 - Environment variables and secrets.
-- The agent's own conversation file.
+- The agent's own conversation file, unless you use `--include-conversation`.
 - Running processes.
 
 ## Use
@@ -54,6 +56,24 @@ Safety rules for `--start-agent`:
 - If the agent does not start, the files stay restored. Claude Code asks you to trust a new folder first: run `claude` in the restored checkout once, accept the prompt, and run the restore again with a clean checkout.
 
 The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The tests use it.
+
+## Write the summary
+
+- With an agent: copy `skills/handoff/SKILL.md` into your Claude Code skills folder. The agent then writes the summary and runs `pack` for you.
+- Without an agent: `pack --auto-summary` drafts the summary from Git (branch, last 5 commits, status, diff stat). `--summary FILE` wins when you give both.
+
+## Move the conversation (experimental, opt-in)
+
+```
+python handoff.py pack --out handoff-bundle --include-conversation
+python handoff.py restore path/to/handoff-bundle
+claude --resume <session id printed by restore>
+```
+
+- Pack copies the newest Claude Code session of this repository. Use `--include-conversation SESSION_ID` to pick one.
+- Restore copies it to the Claude Code folder of the restoring checkout. It stops, before it changes any file, when that session file exists.
+- The bundle then holds the whole conversation with every command output. Pack prints a warning. Pack refuses when the pattern scan finds a secret in it.
+- The session file format belongs to Claude Code and can change.
 
 ## Safety rules
 

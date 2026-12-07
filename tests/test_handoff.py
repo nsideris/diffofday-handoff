@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -276,6 +277,101 @@ class HandoffRoundTrip(unittest.TestCase):
 
         self.assertIn("environment variables", packed.stdout)
         self.assertIn("ignored files", packed.stdout)
+
+
+    def claude_home(self, text='{"type":"user"}\n', session="11111111-aaaa-bbbb-cccc-222222222222"):
+        home = Path(self.tmp.name) / "claude-home"
+        folder = home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.source.resolve()))
+        folder.mkdir(parents=True)
+        (folder / f"{session}.jsonl").write_text(text)
+        return {**os.environ, "HANDOFF_CLAUDE_HOME": str(home)}, home, session
+
+    def other_home(self):
+        return {**os.environ, "HANDOFF_CLAUDE_HOME": str(Path(self.tmp.name) / "other-home")}
+
+    def session_path(self, env, checkout, session):
+        folder = re.sub(r"[^A-Za-z0-9]", "-", str(checkout.resolve()))
+        return Path(env["HANDOFF_CLAUDE_HOME"]) / "projects" / folder / f"{session}.jsonl"
+
+    def run_with(self, env, cwd, *args):
+        return subprocess.run([sys.executable, str(TOOL), *args], cwd=cwd, capture_output=True, text=True, env=env)
+
+    def test_when_auto_summary_is_set_without_a_summary_file_then_the_summary_lists_commits_and_changes(self):
+        (self.source / "app.txt").write_text("one\nchanged\nthree\n")
+        (self.source / "new.txt").write_text("fresh\n")
+
+        packed = handoff(self.source, "pack", "--out", str(self.bundle), "--auto-summary")
+
+        text = (self.bundle / "SUMMARY.md").read_text()
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        self.assertIn("The branch is feature/login", text)
+        self.assertIn("first", text)
+        self.assertIn("app.txt", text)
+        self.assertIn("?? new.txt", text)
+        self.assertIn("## Suggested skills", text)
+
+    def test_when_a_summary_file_and_auto_summary_are_both_given_then_the_agent_summary_wins(self):
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nTask: login form\n")
+
+        handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary), "--auto-summary")
+
+        text = (self.bundle / "SUMMARY.md").read_text()
+        self.assertIn("Task: login form", text)
+        self.assertNotIn("drafted from Git", text)
+
+    def test_when_the_conversation_is_included_then_the_other_machine_can_resume_the_session(self):
+        env, _, session = self.claude_home('{"type":"user","text":"add login"}\n')
+        packed = self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+        other = self.other_home()
+
+        restored = self.run_with(other, self.second, "restore", str(self.bundle))
+
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        self.assertIn("whole conversation", packed.stdout)
+        self.assertNotIn("conversation file", packed.stdout)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertIn(f"claude --resume {session}", restored.stdout)
+        self.assertEqual(self.session_path(other, self.second, session).read_text(), '{"type":"user","text":"add login"}\n')
+
+    def test_when_the_conversation_is_not_requested_then_it_is_not_in_the_bundle(self):
+        env, _, _ = self.claude_home()
+
+        self.run_with(env, self.source, "pack", "--out", str(self.bundle))
+
+        self.assertFalse((self.bundle / "conversation.jsonl").exists())
+
+    def test_when_the_conversation_holds_a_token_then_pack_refuses_and_writes_no_bundle(self):
+        env, _, _ = self.claude_home('{"text":"ghp_' + "b" * 36 + '"}\n')
+
+        packed = self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+
+        self.assertEqual(packed.returncode, 2)
+        self.assertIn("(conversation)", packed.stderr)
+        self.assertFalse(self.bundle.exists())
+
+    def test_when_a_named_session_does_not_exist_then_pack_says_so(self):
+        env, _, _ = self.claude_home()
+
+        packed = self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation", "no-such-session")
+
+        self.assertEqual(packed.returncode, 2)
+        self.assertIn("no-such-session", packed.stderr)
+
+    def test_when_the_session_file_already_exists_on_the_other_machine_then_restore_stops_before_any_change(self):
+        env, _, session = self.claude_home()
+        self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+        other = self.other_home()
+        existing = self.session_path(other, self.second, session)
+        existing.parent.mkdir(parents=True)
+        existing.write_text("old\n")
+
+        restored = self.run_with(other, self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertIn("already exists", restored.stderr)
+        self.assertEqual(git(self.second, "status", "--porcelain").strip(), "")
+        self.assertEqual(existing.read_text(), "old\n")
 
 
 if __name__ == "__main__":

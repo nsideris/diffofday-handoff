@@ -49,6 +49,8 @@ def parse_args(argv):
     pack = commands.add_parser("pack", help="save branch, changes and summary into a folder")
     pack.add_argument("--out", default="handoff-bundle")
     pack.add_argument("--summary", help="file with the summary written by the agent")
+    pack.add_argument("--auto-summary", action="store_true", help="draft the summary from Git when --summary is not given")
+    pack.add_argument("--include-conversation", nargs="?", const="", metavar="SESSION_ID", help="also pack a Claude Code session file (default: the newest one)")
     pack.set_defaults(run=run_pack)
     restore = commands.add_parser("restore", help="restore a bundle in the current checkout")
     restore.add_argument("bundle")
@@ -65,10 +67,14 @@ def run_pack(args):
     meta = {"branch": current_branch(root), "head": git(root, "rev-parse", "HEAD").strip()}
     patch = git_bytes(root, "diff", "HEAD", "--binary")
     untracked = list_untracked(root)
-    refuse_secrets(root, patch, untracked)
-    write_bundle(out, root, meta, patch, untracked, args.summary)
+    conversation = find_conversation(root, args.include_conversation) if args.include_conversation is not None else None
+    refuse_secrets(root, patch, untracked, conversation)
+    if conversation:
+        meta["conversation"] = conversation.stem
+        print("warning: the bundle holds your whole conversation, with every command output. Share it only with yourself.")
+    write_bundle(out, root, meta, patch, untracked, args.summary, args.auto_summary, conversation)
     print(f"packed {meta['branch']} at {meta['head'][:10]}: {len(patch)} patch bytes, {len(untracked)} untracked files -> {out}")
-    print("not carried: " + "; ".join(NOT_CARRIED))
+    print("not carried: " + "; ".join(item for item in NOT_CARRIED if not (conversation and "conversation" in item)))
 
 
 def repo_root():
@@ -95,11 +101,34 @@ def list_untracked(root):
     return [name for name in raw.decode().split("\0") if name]
 
 
-def refuse_secrets(root, patch, untracked):
+def claude_projects():
+    return Path(os.environ.get("HANDOFF_CLAUDE_HOME") or Path.home() / ".claude") / "projects"
+
+
+def project_folder(root):
+    return claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", str(root.resolve()))
+
+
+def find_conversation(root, session_id):
+    folder = project_folder(root)
+    if session_id:
+        found = folder / f"{session_id}.jsonl"
+        if not re.fullmatch(r"[A-Za-z0-9-]+", session_id) or not found.is_file():
+            raise HandoffError(f"no session {session_id} in {folder}")
+        return found
+    sessions = sorted(folder.glob("*.jsonl"), key=lambda path: path.stat().st_mtime, reverse=True) if folder.is_dir() else []
+    if not sessions:
+        raise HandoffError(f"no Claude Code session found for this repository in {folder}")
+    return sessions[0]
+
+
+def refuse_secrets(root, patch, untracked, conversation=None):
     hits = [name for name in untracked if SECRET_NAME.search(name)]
     hits += [name for name in untracked if has_secret_text((root / name).read_bytes())]
     if has_secret_text(patch):
         hits.append("(tracked changes)")
+    if conversation and has_secret_text(conversation.read_bytes()):
+        hits.append("(conversation)")
     if hits:
         raise HandoffError("refusing to pack, these look like secrets: " + ", ".join(sorted(set(hits))))
 
@@ -108,7 +137,7 @@ def has_secret_text(data):
     return bool(SECRET_TEXT.search(data.decode("utf-8", errors="ignore")))
 
 
-def write_bundle(out, root, meta, patch, untracked, summary):
+def write_bundle(out, root, meta, patch, untracked, summary, auto_summary=False, conversation=None):
     out.mkdir(parents=True, exist_ok=True)
     (out / "meta.json").write_text(json.dumps({**meta, "untracked": untracked}, indent=2))
     (out / "tracked.patch").write_bytes(patch)
@@ -116,7 +145,24 @@ def write_bundle(out, root, meta, patch, untracked, summary):
         target = out / "untracked" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
-    (out / "SUMMARY.md").write_text(build_summary(Path(summary).read_text() if summary else None))
+    if conversation:
+        shutil.copyfile(conversation, out / "conversation.jsonl")
+    body = Path(summary).read_text() if summary else draft_summary(root) if auto_summary else None
+    (out / "SUMMARY.md").write_text(build_summary(body))
+
+
+def draft_summary(root):
+    branch = current_branch(root)
+    commits = git(root, "log", "-5", "--format=- %h %s").strip() or "- (no commits)"
+    status = git(root, "status", "--short").strip() or "(clean)"
+    stat = git(root, "diff", "HEAD", "--stat").strip() or "(no tracked changes)"
+    return (
+        "# Hand-off summary (drafted from Git, not written by an agent)\n\n"
+        f"## Task\nNot stated. The branch is {branch}.\n\n"
+        f"## Last 5 steps\nLast 5 commits:\n{commits}\n\n"
+        f"## Work in progress\n```\n{status}\n```\n```\n{stat}\n```\n\n"
+        "## Next step\nNot stated. Read the changes above and decide.\n"
+    )
 
 
 def build_summary(body):
@@ -134,6 +180,7 @@ def run_restore(args):
     if args.start_agent is not None:
         ensure_no_agent_config(bundle, meta)
     ensure_clean(root)
+    ensure_no_conversation_clash(root, meta)
     ensure_commit(root, meta["head"])
     ensure_branch(root, meta["branch"], meta["head"])
     apply_patch(root, bundle / "tracked.patch")
@@ -141,8 +188,33 @@ def run_restore(args):
     summary = (bundle / "SUMMARY.md").read_text()
     print(f"restored {meta['branch']} at {meta['head'][:10]}")
     print(summary)
+    restore_conversation(root, bundle, meta)
     if args.start_agent is not None and (args.yes or confirm_start()):
         start_agent(root, args.start_agent or f"Resume {meta['branch']}", summary)
+
+
+def conversation_target(root, meta):
+    session = meta.get("conversation")
+    if not session:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9-]+", session):
+        raise HandoffError("the bundle has an invalid session id")
+    return project_folder(root) / f"{session}.jsonl"
+
+
+def ensure_no_conversation_clash(root, meta):
+    target = conversation_target(root, meta)
+    if target and target.exists():
+        raise HandoffError(f"the session file {target} already exists here")
+
+
+def restore_conversation(root, bundle, meta):
+    target = conversation_target(root, meta)
+    if not target:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(bundle / "conversation.jsonl", target)
+    print(f"conversation restored. Continue it with: claude --resume {meta['conversation']}")
 
 
 def ensure_no_agent_config(bundle, meta):
