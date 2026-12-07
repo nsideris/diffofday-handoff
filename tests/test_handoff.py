@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -325,7 +326,7 @@ class HandoffRoundTrip(unittest.TestCase):
         packed = self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
         other = self.other_home()
 
-        restored = self.run_with(other, self.second, "restore", str(self.bundle))
+        restored = self.run_with(other, self.second, "restore", str(self.bundle), "--restore-conversation")
 
         self.assertEqual(packed.returncode, 0, packed.stderr)
         self.assertIn("whole conversation", packed.stdout)
@@ -366,12 +367,53 @@ class HandoffRoundTrip(unittest.TestCase):
         existing.parent.mkdir(parents=True)
         existing.write_text("old\n")
 
-        restored = self.run_with(other, self.second, "restore", str(self.bundle))
+        restored = self.run_with(other, self.second, "restore", str(self.bundle), "--restore-conversation")
 
         self.assertEqual(restored.returncode, 2)
         self.assertIn("already exists", restored.stderr)
         self.assertEqual(git(self.second, "status", "--porcelain").strip(), "")
         self.assertEqual(existing.read_text(), "old\n")
+
+
+    def test_when_restore_runs_without_the_conversation_flag_then_the_session_is_not_installed(self):
+        env, _, session = self.claude_home()
+        self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+        other = self.other_home()
+
+        restored = self.run_with(other, self.second, "restore", str(self.bundle))
+
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertIn("--restore-conversation", restored.stdout)
+        self.assertFalse(self.session_path(other, self.second, session).exists())
+
+    def test_when_the_bundled_conversation_names_another_session_then_restore_does_not_install_it(self):
+        env, _, session = self.claude_home()
+        self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+        (self.bundle / "conversation.jsonl").write_text('{"sessionId":"other-session"}\n')
+        other = self.other_home()
+
+        restored = self.run_with(other, self.second, "restore", str(self.bundle), "--restore-conversation")
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertFalse(self.session_path(other, self.second, session).exists())
+
+    def test_when_the_summary_holds_a_token_then_pack_refuses_and_writes_no_bundle(self):
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nuse ghp_" + "c" * 36 + "\n")
+
+        packed = handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+
+        self.assertEqual(packed.returncode, 2)
+        self.assertIn("(summary)", packed.stderr)
+        self.assertFalse(self.bundle.exists())
+
+    def test_when_the_conversation_holds_an_anthropic_key_or_a_credential_url_then_pack_refuses(self):
+        for text in ('{"t":"sk-ant-api03-' + "d" * 30 + '"}\n', '{"t":"postgres://user:hunter22@db/x"}\n'):
+            with self.subTest(text=text[:25]):
+                env, home, _ = self.claude_home(text, session="s-" + str(abs(hash(text)) % 1000))
+                packed = self.run_with(env, self.source, "pack", "--out", str(self.bundle), "--include-conversation")
+                self.assertEqual(packed.returncode, 2)
+                shutil.rmtree(home)
 
 
 if __name__ == "__main__":

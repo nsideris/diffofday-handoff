@@ -11,7 +11,7 @@ from pathlib import Path
 
 SECRET_NAME = re.compile(r"(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.key|.*\.p12)$")
 SECRET_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9]{32,}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9]{32,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-ant-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|://[^/\s:@]+:[^/\s@]{3,}@"
 )
 NOT_CARRIED = [
     "ignored files (build output, node_modules, .venv)",
@@ -55,6 +55,7 @@ def parse_args(argv):
     restore = commands.add_parser("restore", help="restore a bundle in the current checkout")
     restore.add_argument("bundle")
     restore.add_argument("--start-agent", nargs="?", const="", metavar="NAME", help="start a background agent with the summary as its prompt")
+    restore.add_argument("--restore-conversation", action="store_true", help="install the conversation from the bundle (it is untrusted data)")
     restore.add_argument("--yes", action="store_true", help="do not ask before the agent starts")
     restore.set_defaults(run=run_restore)
     return parser.parse_args(argv)
@@ -68,11 +69,13 @@ def run_pack(args):
     patch = git_bytes(root, "diff", "HEAD", "--binary")
     untracked = list_untracked(root)
     conversation = find_conversation(root, args.include_conversation) if args.include_conversation is not None else None
-    refuse_secrets(root, patch, untracked, conversation)
+    conversation_bytes = conversation.read_bytes() if conversation else None
+    summary_text = build_summary(Path(args.summary).read_text() if args.summary else draft_summary(root) if args.auto_summary else None)
+    refuse_secrets(root, patch, untracked, conversation_bytes, summary_text)
     if conversation:
         meta["conversation"] = conversation.stem
         print("warning: the bundle holds your whole conversation, with every command output. Share it only with yourself.")
-    write_bundle(out, root, meta, patch, untracked, args.summary, args.auto_summary, conversation)
+    write_bundle(out, root, meta, patch, untracked, summary_text, conversation_bytes)
     print(f"packed {meta['branch']} at {meta['head'][:10]}: {len(patch)} patch bytes, {len(untracked)} untracked files -> {out}")
     print("not carried: " + "; ".join(item for item in NOT_CARRIED if not (conversation and "conversation" in item)))
 
@@ -122,13 +125,15 @@ def find_conversation(root, session_id):
     return sessions[0]
 
 
-def refuse_secrets(root, patch, untracked, conversation=None):
+def refuse_secrets(root, patch, untracked, conversation=None, summary=""):
     hits = [name for name in untracked if SECRET_NAME.search(name)]
     hits += [name for name in untracked if has_secret_text((root / name).read_bytes())]
     if has_secret_text(patch):
         hits.append("(tracked changes)")
-    if conversation and has_secret_text(conversation.read_bytes()):
+    if conversation and has_secret_text(conversation):
         hits.append("(conversation)")
+    if has_secret_text(summary.encode()):
+        hits.append("(summary)")
     if hits:
         raise HandoffError("refusing to pack, these look like secrets: " + ", ".join(sorted(set(hits))))
 
@@ -137,7 +142,7 @@ def has_secret_text(data):
     return bool(SECRET_TEXT.search(data.decode("utf-8", errors="ignore")))
 
 
-def write_bundle(out, root, meta, patch, untracked, summary, auto_summary=False, conversation=None):
+def write_bundle(out, root, meta, patch, untracked, summary_text, conversation=None):
     out.mkdir(parents=True, exist_ok=True)
     (out / "meta.json").write_text(json.dumps({**meta, "untracked": untracked}, indent=2))
     (out / "tracked.patch").write_bytes(patch)
@@ -146,9 +151,8 @@ def write_bundle(out, root, meta, patch, untracked, summary, auto_summary=False,
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
     if conversation:
-        shutil.copyfile(conversation, out / "conversation.jsonl")
-    body = Path(summary).read_text() if summary else draft_summary(root) if auto_summary else None
-    (out / "SUMMARY.md").write_text(build_summary(body))
+        (out / "conversation.jsonl").write_bytes(conversation)
+    (out / "SUMMARY.md").write_text(summary_text)
 
 
 def draft_summary(root):
@@ -180,7 +184,8 @@ def run_restore(args):
     if args.start_agent is not None:
         ensure_no_agent_config(bundle, meta)
     ensure_clean(root)
-    ensure_no_conversation_clash(root, meta)
+    if args.restore_conversation:
+        ensure_no_conversation_clash(root, meta)
     ensure_commit(root, meta["head"])
     ensure_branch(root, meta["branch"], meta["head"])
     apply_patch(root, bundle / "tracked.patch")
@@ -188,7 +193,7 @@ def run_restore(args):
     summary = (bundle / "SUMMARY.md").read_text()
     print(f"restored {meta['branch']} at {meta['head'][:10]}")
     print(summary)
-    restore_conversation(root, bundle, meta)
+    restore_conversation(root, bundle, meta, args.restore_conversation)
     if args.start_agent is not None and (args.yes or confirm_start()):
         start_agent(root, args.start_agent or f"Resume {meta['branch']}", summary)
 
@@ -208,13 +213,27 @@ def ensure_no_conversation_clash(root, meta):
         raise HandoffError(f"the session file {target} already exists here")
 
 
-def restore_conversation(root, bundle, meta):
+def restore_conversation(root, bundle, meta, wanted):
     target = conversation_target(root, meta)
     if not target:
         return
+    if not wanted:
+        print("the bundle holds a conversation. It is untrusted data and was not installed. Add --restore-conversation to install it.")
+        return
+    ensure_valid_session(bundle / "conversation.jsonl", meta["conversation"])
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(bundle / "conversation.jsonl", target)
     print(f"conversation restored. Continue it with: claude --resume {meta['conversation']}")
+
+
+def ensure_valid_session(path, session):
+    try:
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (ValueError, OSError):
+        raise HandoffError("the conversation in the bundle is not valid JSON lines")
+    foreign = {entry.get("sessionId") for entry in lines if isinstance(entry, dict) and entry.get("sessionId")} - {session}
+    if foreign:
+        raise HandoffError("the conversation in the bundle names a different session than meta.json")
 
 
 def ensure_no_agent_config(bundle, meta):

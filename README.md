@@ -66,14 +66,16 @@ The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The
 
 ```
 python handoff.py pack --out handoff-bundle --include-conversation
-python handoff.py restore path/to/handoff-bundle
+python handoff.py restore path/to/handoff-bundle --restore-conversation
 claude --resume <session id printed by restore>
 ```
 
 - Pack copies the newest Claude Code session of this repository. Use `--include-conversation SESSION_ID` to pick one.
-- Restore copies it to the Claude Code folder of the restoring checkout. It stops, before it changes any file, when that session file exists.
+- Restore does not install the conversation unless you add `--restore-conversation`. A bundle is untrusted data, and a session carries instructions that the agent follows.
+- With the flag, restore checks the JSON lines and the session id, then copies the file to the Claude Code folder of the restoring checkout. It stops, before it changes any file, when that session file exists.
 - The bundle then holds the whole conversation with every command output. Pack prints a warning. Pack refuses when the pattern scan finds a secret in it.
 - The session file format belongs to Claude Code and can change.
+- The secret scan is a pattern check (keys, tokens, JWTs, credential URLs). It does not find every secret. The summary is scanned too.
 
 ## Safety rules
 
