@@ -1,3 +1,5 @@
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -120,6 +122,60 @@ class HandoffRoundTrip(unittest.TestCase):
 
         self.assertEqual(restored.returncode, 2)
         self.assertIn("git fetch", restored.stderr)
+
+    def test_when_a_summary_is_packed_then_it_starts_with_the_time_and_a_stale_warning_and_has_a_skills_section(self):
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nTask: login form\n")
+        handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+
+        text = (self.bundle / "SUMMARY.md").read_text()
+
+        lines = text.splitlines()
+        self.assertRegex(lines[0], r"^Written: 20\d\d-\d\d-\d\dT\d\d:\d\d")
+        self.assertIn("Check branches, pull requests and issues before you act", lines[1])
+        self.assertIn("Task: login form", text)
+        self.assertIn("## Suggested skills", text)
+
+    def test_when_the_summary_has_its_own_skills_section_then_pack_keeps_one_section(self):
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\n## Suggested skills\n- tdd-process\n")
+        handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+
+        text = (self.bundle / "SUMMARY.md").read_text()
+
+        self.assertEqual(text.count("## Suggested skills"), 1)
+        self.assertIn("- tdd-process", text)
+
+    def test_when_start_agent_is_set_then_a_background_agent_gets_the_summary_as_its_prompt(self):
+        (self.source / "app.txt").write_text("one\nTWO\nthree\n")
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nTask: login form $HOME `x`\n")
+        handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+        record = self.second.parent / "agent-call.json"
+        fake = self.second.parent / "fake_agent.py"
+        fake.write_text("import json, os, sys\njson.dump({'argv': sys.argv[1:], 'cwd': os.getcwd()}, open(os.environ['AGENT_RECORD'], 'w'))\n")
+        env = {**os.environ, "AGENT_RECORD": str(record), "HANDOFF_AGENT_COMMAND": json.dumps([sys.executable, str(fake)])}
+
+        restored = subprocess.run([sys.executable, str(TOOL), "restore", str(self.bundle), "--start-agent", "Fix login bug"],
+                                  cwd=self.second, capture_output=True, text=True, env=env)
+
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        call = json.loads(record.read_text())
+        self.assertEqual(call["argv"][:4], ["--bg", "--name", "Fix login bug", "--"])
+        self.assertIn("Task: login form $HOME `x`", call["argv"][4])
+        self.assertEqual(Path(call["cwd"]).resolve(), self.second.resolve())
+
+    def test_when_the_agent_cannot_start_then_the_files_stay_restored_and_the_error_says_so(self):
+        (self.source / "app.txt").write_text("one\nTWO\nthree\n")
+        handoff(self.source, "pack", "--out", str(self.bundle))
+        env = {**os.environ, "HANDOFF_AGENT_COMMAND": json.dumps(["no-such-agent-program"])}
+
+        restored = subprocess.run([sys.executable, str(TOOL), "restore", str(self.bundle), "--start-agent"],
+                                  cwd=self.second, capture_output=True, text=True, env=env)
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertIn("files are restored", restored.stderr)
+        self.assertEqual((self.second / "app.txt").read_text(), "one\nTWO\nthree\n")
 
     def test_when_pack_runs_then_it_lists_what_the_bundle_does_not_carry(self):
         packed = handoff(self.source, "pack", "--out", str(self.bundle))

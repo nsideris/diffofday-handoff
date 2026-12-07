@@ -10,6 +10,7 @@ This is a small tool from [Diff of the Day](https://diffofday.com/editions/2026-
 - A patch of all tracked changes (staged and unstaged).
 - A copy of untracked files that Git does not ignore.
 - A summary file that the agent writes: the task, the last 5 steps and the next step.
+- The summary starts with the time of packing and a warning that every claim may have moved on. It ends with a "Suggested skills" section.
 
 ## What the bundle does not hold
 
@@ -35,6 +36,14 @@ python handoff.py restore path/to/handoff-bundle
 ```
 
 The restore prints the summary. Give it to your agent as the first message.
+
+To start a background Claude Code agent with the summary as its prompt, add `--start-agent`:
+
+```
+python handoff.py restore path/to/handoff-bundle --start-agent "Fix login bug"
+```
+
+The tool runs `claude --bg --name "<name>" -- "<summary>"` in the restored checkout. Without a name it uses "Resume" and the branch name. If the agent does not start, the files stay restored. The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The tests use it.
 
 ## Safety rules
 

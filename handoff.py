@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 SECRET_NAME = re.compile(r"(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.key|.*\.p12)$")
@@ -17,7 +19,9 @@ NOT_CARRIED = [
     "the agent's own conversation file",
     "running processes",
 ]
-SUMMARY_TEMPLATE = "# Hand-off summary\n\n## Task\n\n## Last 5 steps\n\n## Next step\n"
+SUMMARY_BODY = "## Task\n\n## Last 5 steps\n\n## Next step\n"
+SKILLS_HEADING = "## Suggested skills"
+STALE_WARNING = "Every claim here was true at that time and may have moved on. Check branches, pull requests and issues before you act."
 
 
 class HandoffError(Exception):
@@ -43,6 +47,7 @@ def parse_args(argv):
     pack.set_defaults(run=run_pack)
     restore = commands.add_parser("restore", help="restore a bundle in the current checkout")
     restore.add_argument("bundle")
+    restore.add_argument("--start-agent", nargs="?", const="", metavar="NAME", help="start a background agent with the summary as its prompt")
     restore.set_defaults(run=run_restore)
     return parser.parse_args(argv)
 
@@ -105,7 +110,15 @@ def write_bundle(out, root, meta, patch, untracked, summary):
         target = out / "untracked" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
-    (out / "SUMMARY.md").write_text(Path(summary).read_text() if summary else SUMMARY_TEMPLATE)
+    (out / "SUMMARY.md").write_text(build_summary(Path(summary).read_text() if summary else None))
+
+
+def build_summary(body):
+    stamp = datetime.now().astimezone().isoformat(timespec="minutes")
+    text = (body or "# Hand-off summary\n\n" + SUMMARY_BODY).rstrip() + "\n"
+    if SKILLS_HEADING not in text:
+        text += f"\n{SKILLS_HEADING}\n"
+    return f"Written: {stamp}\n{STALE_WARNING}\n\n{text}"
 
 
 def run_restore(args):
@@ -117,8 +130,19 @@ def run_restore(args):
     ensure_branch(root, meta["branch"], meta["head"])
     apply_patch(root, bundle / "tracked.patch")
     copy_untracked(root, bundle, meta["untracked"])
+    summary = (bundle / "SUMMARY.md").read_text()
     print(f"restored {meta['branch']} at {meta['head'][:10]}")
-    print((bundle / "SUMMARY.md").read_text())
+    print(summary)
+    if args.start_agent is not None:
+        start_agent(root, args.start_agent or f"Resume {meta['branch']}", summary)
+
+
+def start_agent(root, name, summary):
+    command = json.loads(os.environ.get("HANDOFF_AGENT_COMMAND", '["claude"]'))
+    try:
+        subprocess.run([*command, "--bg", "--name", name, "--", summary], cwd=root, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise HandoffError(f"the files are restored, but the agent did not start: {error}")
 
 
 def ensure_clean(root):
