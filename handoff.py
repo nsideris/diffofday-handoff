@@ -162,8 +162,10 @@ def start_agent(root, name, summary):
     program = resolve_outside(root, command[0])
     try:
         subprocess.run([program, *command[1:], "--bg", "--name", name, "--", AGENT_PROMPT + summary], cwd=root, check=True)
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise HandoffError(f"the files are restored, but the agent did not start: {error}")
+    except subprocess.CalledProcessError as error:
+        raise HandoffError(f"the files are restored, but the agent did not start (exit status {error.returncode}). Read the message above")
+    except OSError as error:
+        raise HandoffError(f"the files are restored, but the agent did not start: {error.strerror}")
 
 
 def resolve_outside(root, program):

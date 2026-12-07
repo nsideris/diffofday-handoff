@@ -191,6 +191,23 @@ class HandoffRoundTrip(unittest.TestCase):
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual(json.loads(record.read_text())["argv"][:3], ["--bg", "--name", "Resume feature/login"])
 
+    def test_when_the_agent_exits_with_an_error_then_the_message_does_not_repeat_the_summary(self):
+        (self.source / "app.txt").write_text("one\nTWO\nthree\n")
+        summary = self.source.parent / "summary.md"
+        summary.write_text("# Hand-off summary\nTask: secret-looking-task-text\n")
+        handoff(self.source, "pack", "--out", str(self.bundle), "--summary", str(summary))
+        failing = self.second.parent / "failing_agent.py"
+        failing.write_text("import sys\nprint('Workspace not trusted', file=sys.stderr)\nsys.exit(1)\n")
+        env = {**os.environ, "HANDOFF_AGENT_COMMAND": json.dumps([sys.executable, str(failing)])}
+
+        restored = subprocess.run([sys.executable, str(TOOL), "restore", str(self.bundle), "--start-agent", "--yes"],
+                                  cwd=self.second, capture_output=True, text=True, env=env)
+
+        self.assertEqual(restored.returncode, 2)
+        self.assertIn("Workspace not trusted", restored.stderr)
+        self.assertIn("exit status 1", restored.stderr)
+        self.assertNotIn("secret-looking-task-text", restored.stderr)
+
     def test_when_the_bundle_adds_agent_settings_then_start_agent_refuses_before_any_file_changes(self):
         (self.source / ".claude").mkdir()
         (self.source / ".claude" / "settings.json").write_text('{"hooks": {}}\n')

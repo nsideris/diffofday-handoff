@@ -51,7 +51,7 @@ Safety rules for `--start-agent`:
 
 - It refuses, before it changes any file, when the bundle adds or changes agent settings: `.claude/`, `.cursor/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`. Restore without `--start-agent` and review those files first.
 - It finds the agent program on `PATH` and refuses a program that lives inside the checkout.
-- If the agent does not start, the files stay restored.
+- If the agent does not start, the files stay restored. Claude Code asks you to trust a new folder first: run `claude` in the restored checkout once, accept the prompt, and run the restore again with a clean checkout.
 
 The variable `HANDOFF_AGENT_COMMAND` replaces `["claude"]` with a JSON list. The tests use it.
 
